@@ -29,16 +29,35 @@ enum {
 };
 enum { TYPE_ITEMS = 1, TYPE_ERROR = 2, TYPE_READY = 3 };
 
+#if defined(PBL_PLATFORM_APLITE)
+// Aplite has 24 KB for code and heap together, and every open screen holds a full list: shorter
+// lists, shorter fields (they're cut with an ellipsis on its narrow screen anyway) and a smaller
+// inbox. The phone sends aplite less to match (APLITE_LIMITS in src/pkjs/transit.js).
+#define MAX_ITEMS 8
+#define KEY_LEN 24
+#define TITLE_LEN 32
+#define SUBTITLE_LEN 40
+#define DETAIL_LEN 16
+#define INBOX_SIZE 1100
+#else
 #define MAX_ITEMS 16
 #define KEY_LEN 28
-#define ROUTE_LEN 12
-#define TRIP_LEN 16
 #define TITLE_LEN 40
 #define SUBTITLE_LEN 56
 #define DETAIL_LEN 32
+#define INBOX_SIZE 2048
+#endif
+#define ROUTE_LEN 12
+#define TRIP_LEN 16
 #define BADGE_LEN 8
 #define STATUS_LEN 96
-#define INBOX_SIZE 2048
+// Aplite: a list screen covered by another one frees its rows and fetches them again when it's
+// back on top, so only the visible screen holds a list.
+#if defined(PBL_PLATFORM_APLITE)
+#define DROP_HIDDEN_LISTS 1
+#else
+#define DROP_HIDDEN_LISTS 0
+#endif
 #define OUTBOX_SIZE 128
 #define REFRESH_MS (30 * 1000)
 
@@ -85,8 +104,14 @@ typedef struct {
   Layer *title_bar;
   MenuLayer *menu;
   AppTimer *timer;
-  Item items[MAX_ITEMS];
+  AppTimer *retry_timer;  // resends a request that found the outbox busy
+  int retries;
+  Item *items;            // `count` rows on the heap (NULL when there are none)
   int count;
+#if DROP_HIDDEN_LISTS
+  bool dropped;           // rows freed while covered: fetch them again on appear
+  int16_t restore_row;    // selected row to go back to once they're in, or -1
+#endif
   char header[TITLE_LEN];
   char status[STATUS_LEN];  // shown in place of the list when count == 0
   bool alert_banner;        // opened by a firing leave alert: red "Leave now!" title bar
@@ -99,6 +124,7 @@ typedef struct {
   bool detail_gone;            // a refresh no longer lists it: it has left
   Layer *canvas;
   ActionBarLayer *action_bar;
+  Layer *bar_icons;            // Aplite: draws the action bar's icons (see action_bar_icons)
   AppTimer *second_timer;      // redraws the countdown
 } View;
 
@@ -132,6 +158,7 @@ static View *push_view(int request, const char *header, const char *stop_id, con
 static void push_detail(View *from, const Item *it);
 static void view_load(Window *window);
 static void view_appear(Window *window);
+static void view_disappear(Window *window);
 static void view_unload(Window *window);
 static void alert_editor_open(View *from, const Item *it);
 
@@ -182,8 +209,27 @@ static void parse_color(const char *s, size_t len, Item *it) {
 #endif
 }
 
-// Parses '\n'/'\t' records (see protocol above) into items.
-static int parse_items(const char *payload, Item *items) {
+// Replaces a view's rows (taking ownership of `items`).
+static void view_set_items(View *v, Item *items, int count) {
+  free(v->items);
+  v->items = items;
+  v->count = items ? count : 0;
+}
+
+// Parses '\n'/'\t' records (see protocol above) into a new array of *count items. Returns NULL
+// when there are none, or no memory for them.
+static Item *parse_items(const char *payload, int *count) {
+  int lines = 0;
+  for (const char *q = payload; *q && lines < MAX_ITEMS; lines++) {
+    const char *nl = strchr(q, '\n');
+    q = nl ? nl + 1 : q + strlen(q);
+  }
+  *count = 0;
+  Item *items = lines ? calloc(lines, sizeof(Item)) : NULL;
+  if (!items) {
+    return NULL;
+  }
+
   int n = 0;
   const char *p = payload;
   while (*p && n < MAX_ITEMS) {
@@ -217,7 +263,8 @@ static int parse_items(const char *payload, Item *items) {
 
     p = *line_end ? line_end + 1 : line_end;
   }
-  return n;
+  *count = n;
+  return items;
 }
 
 static View *top_view(void) {
@@ -372,6 +419,19 @@ static void view_reload(View *v) {
 // ---------------------------------------------------------------------------
 // Phone communication
 // ---------------------------------------------------------------------------
+#define RETRY_MS 500
+#define MAX_RETRIES 6
+
+static void view_request(View *v);
+
+static void retry_request(void *data) {
+  View *v = data;
+  v->retry_timer = NULL;
+  if (top_view() == v) {
+    view_request(v);
+  }
+}
+
 static void view_request(View *v) {
   if (v->request == REQ_NONE) {
     return;
@@ -384,8 +444,15 @@ static void view_request(View *v) {
 
   DictionaryIterator *iter;
   if (app_message_outbox_begin(&iter) != APP_MSG_OK) {
-    return;  // busy or JS not running yet; TYPE_READY / the next refresh will retry
+    // Busy (e.g. a screen that was on top a moment ago is still sending) or JS isn't running
+    // yet: try again shortly, then leave it to TYPE_READY and the next refresh.
+    if (!v->retry_timer && v->retries < MAX_RETRIES) {
+      v->retries++;
+      v->retry_timer = app_timer_register(RETRY_MS, retry_request, v);
+    }
+    return;
   }
+  v->retries = 0;
   dict_write_int32(iter, MESSAGE_KEY_Request, v->request);
   dict_write_int32(iter, MESSAGE_KEY_Seq, v->seq);
   if (v->stop_id[0]) {
@@ -423,16 +490,27 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
   const char *payload = payload_t ? payload_t->value->cstring : "";
 
   if (type_t->value->int32 == TYPE_ITEMS) {
-    v->count = parse_items(payload, v->items);
+    view_set_items(v, NULL, 0);  // free the old rows first: Aplite may not fit both lists
+    int n;
+    Item *items = parse_items(payload, &n);
+    view_set_items(v, items, n);
     if (v->count == 0) {
-      copy_str(v->status, STATUS_LEN, "Nothing here");
+      copy_str(v->status, STATUS_LEN, payload[0] ? "Not enough memory" : "Nothing here");
     }
     if (v->request == REQ_DEPARTURES) {
       view_reload(v);  // so a row scrolled to below exists
       alert_track(v);
     }
+#if DROP_HIDDEN_LISTS
+    if (v->restore_row >= 0 && v->menu && v->count > 0) {
+      view_reload(v);
+      int16_t row = v->restore_row < v->count ? v->restore_row : v->count - 1;
+      menu_layer_set_selected_index(v->menu, (MenuIndex){0, row}, MenuRowAlignCenter, false);
+    }
+    v->restore_row = -1;
+#endif
   } else {
-    v->count = 0;
+    view_set_items(v, NULL, 0);
     copy_str(v->status, STATUS_LEN, payload);
   }
   view_reload(v);
@@ -450,6 +528,7 @@ static void outbox_failed(DictionaryIterator *iter, AppMessageResult reason, voi
 // Drawing
 // ---------------------------------------------------------------------------
 
+#if !defined(PBL_PLATFORM_APLITE)
 // Paint every opaque palette entry of a 1-bit palettized icon with `color`.
 static void tint_icon(GBitmap *icon, GColor color) {
   if (!icon || gbitmap_get_format(icon) != GBitmapFormat1BitPalette) {
@@ -461,6 +540,25 @@ static void tint_icon(GBitmap *icon, GColor color) {
       palette[i] = color;
     }
   }
+}
+#endif
+
+// Draws a glyph icon in `color`.
+// Aplite has no palettized or transparent bitmaps, so its icons (resources/images/aplite/) are
+// opaque white-on-black and get copied as they are for white, or inverted for black. That fills
+// the whole icon box, so it must sit on a matching background: black for white icons (selected
+// rows, action bars), white for black ones.
+static void draw_icon(GContext *ctx, GBitmap *icon, GRect r, GColor color) {
+  if (!icon) {
+    return;
+  }
+#if defined(PBL_PLATFORM_APLITE)
+  graphics_context_set_compositing_mode(ctx, gcolor_equal(color, GColorWhite) ? GCompOpAssign : GCompOpAssignInverted);
+#else
+  tint_icon(icon, color);
+  graphics_context_set_compositing_mode(ctx, GCompOpSet);
+#endif
+  graphics_draw_bitmap_in_rect(ctx, icon, r);
 }
 
 static void draw_text(GContext *ctx, const char *text, const char *font_key, GRect r, GTextAlignment align) {
@@ -586,9 +684,7 @@ static void round_row(GContext *ctx, const Layer *cell, const Item *it, GBitmap 
   int16_t tw = text_width(it->title, font, b.size.w - 2 * ROUND_INSET - lead_w - gap);
   int16_t x = (b.size.w - lead_w - gap - tw) / 2;
   if (icon) {
-    tint_icon(icon, hl ? GColorWhite : GColorBlack);
-    graphics_context_set_compositing_mode(ctx, GCompOpSet);
-    graphics_draw_bitmap_in_rect(ctx, icon, GRect(x, 3, 25, 25));
+    draw_icon(ctx, icon, GRect(x, 3, 25, 25), hl ? GColorWhite : GColorBlack);
   } else if (badge) {
     draw_badge(ctx, GRect(x, 3, lead_w, BADGE_HEIGHT), it, hl);
   }
@@ -704,9 +800,7 @@ static void draw_departure(GContext *ctx, const Layer *cell, const View *v, cons
       gx += min_w;
     }
     if (icon_w) {
-      tint_icon(s_live_icon, hl ? GColorWhite : COLOR_HIGHLIGHT);
-      graphics_context_set_compositing_mode(ctx, GCompOpSet);
-      graphics_draw_bitmap_in_rect(ctx, s_live_icon, GRect(gx + 4, 7, LIVE_ICON_SIZE, LIVE_ICON_SIZE));
+      draw_icon(ctx, s_live_icon, GRect(gx + 4, 7, LIVE_ICON_SIZE, LIVE_ICON_SIZE), hl ? GColorWhite : COLOR_HIGHLIGHT);
     }
     round_text_color(ctx, cell, !override);
     draw_text(ctx, override ? override : it->title, override ? FONT_KEY_GOTHIC_14_BOLD : FONT_KEY_GOTHIC_14,
@@ -734,10 +828,9 @@ static void draw_departure(GContext *ctx, const Layer *cell, const View *v, cons
 
   if (live && s_live_icon) {
     // Bottom-left of the time column, beside "min".
-    tint_icon(s_live_icon, hl ? GColorWhite : COLOR_HIGHLIGHT);
-    graphics_context_set_compositing_mode(ctx, GCompOpSet);
     int16_t icon_x = suffix ? b.size.w - PAD - 22 - LIVE_ICON_SIZE : b.size.w - PAD - LIVE_ICON_SIZE;
-    graphics_draw_bitmap_in_rect(ctx, s_live_icon, GRect(icon_x, icon_y, LIVE_ICON_SIZE, LIVE_ICON_SIZE));
+    draw_icon(ctx, s_live_icon, GRect(icon_x, icon_y, LIVE_ICON_SIZE, LIVE_ICON_SIZE),
+              hl ? GColorWhite : COLOR_HIGHLIGHT);
   }
 }
 
@@ -755,6 +848,19 @@ static void draw_two_lines(GContext *ctx, const Layer *cell, const Item *it) {
   graphics_context_set_text_color(ctx, hl ? GColorWhite : COLOR_SECONDARY);
   draw_text(ctx, it->subtitle, FONT_KEY_GOTHIC_18, GRect(PAD, 22, w, 22), GTextAlignmentLeft);
 }
+
+#if defined(PBL_PLATFORM_APLITE)
+// Main-menu row laid out like the stock one: icon, then title over subtitle.
+static void aplite_main_row(GContext *ctx, const Layer *cell, const Item *it, GBitmap *icon) {
+  GRect b = layer_get_bounds(cell);
+  bool hl = menu_cell_layer_is_highlighted(cell);
+  draw_icon(ctx, icon, GRect(PAD + 2, (b.size.h - 25) / 2, 25, 25), hl ? GColorWhite : GColorBlack);
+  const int16_t x = PAD + 2 + 25 + 8, w = b.size.w - x - PAD;
+  graphics_context_set_text_color(ctx, hl ? GColorWhite : GColorBlack);
+  draw_text(ctx, it->title, FONT_KEY_GOTHIC_24_BOLD, GRect(x, -3, w, 28), GTextAlignmentLeft);
+  draw_text(ctx, it->subtitle, FONT_KEY_GOTHIC_18, GRect(x, 22, w, 22), GTextAlignmentLeft);
+}
+#endif
 
 // Hairline under each unselected row.
 static void draw_separator(GContext *ctx, const Layer *cell) {
@@ -831,6 +937,8 @@ static void draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, void *dat
                     : s_main_icons[0];
 #if defined(PBL_ROUND)
       round_row(ctx, cell, it, icon, it->subtitle, false);  // stock round rows drop the icon
+#elif defined(PBL_PLATFORM_APLITE)
+      aplite_main_row(ctx, cell, it, icon);  // stock rows can't draw Aplite's opaque icons
 #else
       tint_icon(icon, menu_cell_layer_is_highlighted(cell) ? GColorWhite : GColorBlack);
       menu_cell_basic_draw(ctx, cell, it->title, it->subtitle, icon);
@@ -944,6 +1052,7 @@ static GColor detail_accent(const Item *it) {
 #endif
 }
 
+#if !defined(PBL_PLATFORM_APLITE)
 static int32_t ring_angle(int secs) {
   if (secs < 0) secs = 0;
   if (secs > RING_SCALE_SECS) secs = RING_SCALE_SECS;
@@ -976,6 +1085,8 @@ static void draw_ring(GContext *ctx, GRect ring, const View *v, int secs, GColor
   }
 }
 
+#endif
+
 // Slim progress bar for screens too short for the ring.
 static void draw_bar(GContext *ctx, GRect bar, const View *v, int secs, GColor accent) {
   graphics_context_set_fill_color(ctx, PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite));
@@ -998,7 +1109,9 @@ static void detail_update(Layer *layer, GContext *ctx) {
   const Item *it = &v->detail_item;
   GRect b = layer_get_bounds(layer);
   const int16_t w = b.size.w;
+#if !defined(PBL_PLATFORM_APLITE)  // Aplite's screen is too short for the ring: no ring code
   const bool tall = b.size.h >= 190;  // room for the ring (Pebble Time 2)
+#endif
   time_t depart = 0;
   const char *trip;
   parse_departure_key(it->key, &depart, &trip);
@@ -1039,6 +1152,7 @@ static void detail_update(Layer *layer, GContext *ctx) {
                                                        GTextOverflowModeFill, GTextAlignmentCenter);
   GColor big_color = v->detail_gone ? COLOR_SECONDARY : GColorBlack;
 
+#if !defined(PBL_PLATFORM_APLITE)
   if (tall) {
     // Ring with the number and unit centered inside it.
     int16_t d = b.size.h - y - 48;  // leave room for the status lines below
@@ -1057,7 +1171,9 @@ static void detail_update(Layer *layer, GContext *ctx) {
                 GTextAlignmentCenter);
     }
     y += d + 4;
-  } else {
+  } else
+#endif
+  {
     // Number with the unit beside it, then a progress bar.
     int16_t unit_w = unit[0] ? graphics_text_layout_get_content_size(unit, unit_f, GRect(0, 0, w, 30),
                                                                      GTextOverflowModeFill, GTextAlignmentLeft).w + 4 : 0;
@@ -1093,9 +1209,7 @@ static void detail_update(Layer *layer, GContext *ctx) {
   int16_t lx = (w - line_w - icon_w) / 2;
   if (lx < 2) lx = 2;
   if (icon_w) {
-    tint_icon(s_live_icon, COLOR_HIGHLIGHT);
-    graphics_context_set_compositing_mode(ctx, GCompOpSet);
-    graphics_draw_bitmap_in_rect(ctx, s_live_icon, GRect(lx, y + 4, LIVE_ICON_SIZE, LIVE_ICON_SIZE));
+    draw_icon(ctx, s_live_icon, GRect(lx, y + 4, LIVE_ICON_SIZE, LIVE_ICON_SIZE), COLOR_HIGHLIGHT);
   }
   graphics_context_set_text_color(ctx, COLOR_SECONDARY);
   graphics_draw_text(ctx, line, line_f, GRect(lx + icon_w, y, w - lx - icon_w, 22),
@@ -1196,16 +1310,53 @@ static void detail_swipe(const Recognizer *recognizer, RecognizerEvent event) {
 }
 #endif
 
+#if defined(PBL_PLATFORM_APLITE)
+typedef struct {
+  GBitmap *icons[3];  // up, select, down
+} BarIcons;
+
+static void bar_icons_update(Layer *layer, GContext *ctx) {
+  BarIcons *d = layer_get_data(layer);
+  GRect b = layer_get_bounds(layer);
+  const int16_t centers[3] = {b.size.h / 6, b.size.h / 2, b.size.h - b.size.h / 6};
+  for (int i = 0; i < 3; i++) {
+    if (d->icons[i]) {
+      GSize s = gbitmap_get_bounds(d->icons[i]).size;
+      draw_icon(ctx, d->icons[i], GRect((b.size.w - s.w) / 2, centers[i] - s.h / 2, s.w, s.h), GColorWhite);
+    }
+  }
+}
+#endif
+
+// Adds `bar` to `window` with white up/select/down icons. On Aplite the bar can't draw the opaque
+// icons itself, so it stays empty and a layer over it draws them; that layer is returned for the
+// caller to destroy (NULL elsewhere). Call after the window's other layers are added.
+static Layer *action_bar_icons(ActionBarLayer *bar, Window *window, GBitmap *up, GBitmap *select, GBitmap *down) {
+  action_bar_layer_set_background_color(bar, COLOR_BAR);
+  action_bar_layer_add_to_window(bar, window);
+#if defined(PBL_PLATFORM_APLITE)
+  Layer *root = window_get_root_layer(window);
+  GRect b = layer_get_bounds(root);
+  Layer *layer = layer_create_with_data(GRect(b.size.w - ACTION_BAR_WIDTH, 0, ACTION_BAR_WIDTH, b.size.h),
+                                        sizeof(BarIcons));
+  *(BarIcons *)layer_get_data(layer) = (BarIcons){{up, select, down}};
+  layer_set_update_proc(layer, bar_icons_update);
+  layer_add_child(root, layer);
+  return layer;
+#else
+  tint_icon(up, GColorWhite);
+  tint_icon(select, GColorWhite);
+  tint_icon(down, GColorWhite);
+  action_bar_layer_set_icon(bar, BUTTON_ID_UP, up);
+  action_bar_layer_set_icon(bar, BUTTON_ID_SELECT, select);
+  action_bar_layer_set_icon(bar, BUTTON_ID_DOWN, down);
+  return NULL;
+#endif
+}
+
 static void detail_load(View *v, Layer *root, GRect bounds) {
   const int16_t w = bounds.size.w - ACTION_BAR_WIDTH;
   v->action_bar = action_bar_layer_create();
-  action_bar_layer_set_background_color(v->action_bar, COLOR_BAR);
-  tint_icon(s_action_up, GColorWhite);
-  tint_icon(s_action_bell, GColorWhite);
-  tint_icon(s_action_down, GColorWhite);
-  action_bar_layer_set_icon(v->action_bar, BUTTON_ID_UP, s_action_up);
-  action_bar_layer_set_icon(v->action_bar, BUTTON_ID_SELECT, s_action_bell);
-  action_bar_layer_set_icon(v->action_bar, BUTTON_ID_DOWN, s_action_down);
   action_bar_layer_set_click_config_provider(v->action_bar, detail_click_config);
 
 #if !defined(PBL_ROUND)
@@ -1215,7 +1366,7 @@ static void detail_load(View *v, Layer *root, GRect bounds) {
   *(View **)layer_get_data(v->canvas) = v;
   layer_set_update_proc(v->canvas, detail_update);
   layer_add_child(root, v->canvas);
-  action_bar_layer_add_to_window(v->action_bar, v->window);
+  v->bar_icons = action_bar_icons(v->action_bar, v->window, s_action_up, s_action_bell, s_action_down);
   v->second_timer = app_timer_register(1000, detail_second, v);
 
 #if defined(PBL_TOUCH)
@@ -1244,15 +1395,30 @@ static void push_detail(View *from, const Item *it) {
   copy_str(v->stop_id, KEY_LEN, from->stop_id);
   copy_str(v->route, KEY_LEN, from->route);
   copy_str(v->detail_trip, TRIP_LEN, trip);
-  memcpy(v->items, from->items, sizeof(v->items));
-  v->count = from->count;
   v->detail_item = *it;
+#if DROP_HIDDEN_LISTS
+  // The list screen would drop its rows once covered anyway: take them instead of copying.
+  v->restore_row = -1;
+  if (from->menu && from->count > 0) {
+    from->restore_row = menu_layer_get_selected_index(from->menu).row;
+  }
+  view_set_items(v, from->items, from->count);
+  from->items = NULL;
+  from->count = 0;
+#else
+  Item *items = from->count ? malloc(from->count * sizeof(Item)) : NULL;
+  if (items) {
+    memcpy(items, from->items, from->count * sizeof(Item));
+  }
+  view_set_items(v, items, from->count);
+#endif
 
   v->window = window_create();
   window_set_user_data(v->window, v);
   window_set_window_handlers(v->window, (WindowHandlers){
     .load = view_load,
     .appear = view_appear,
+    .disappear = view_disappear,
     .unload = view_unload,
   });
   window_stack_push(v->window, true);
@@ -1320,22 +1486,26 @@ static void main_items_build(View *v) {
     {REQ_FAV_ROUTES, "Fav Routes", "Your saved routes"},
     {REQ_FAV_STOPS, "Fav Stops", "Your saved stops"},
   };
-  memset(v->items, 0, sizeof(v->items));
+  view_set_items(v, NULL, 0);
+  Item *items = calloc(ARRAY_LENGTH(main_items) + 1, sizeof(Item));
+  if (!items) {
+    return;
+  }
   int n = 0;
   for (unsigned i = 0; i < ARRAY_LENGTH(main_items); i++, n++) {
-    snprintf(v->items[n].key, KEY_LEN, "%d", main_items[i].req);
-    copy_str(v->items[n].title, TITLE_LEN, main_items[i].title);
-    copy_str(v->items[n].subtitle, SUBTITLE_LEN, main_items[i].subtitle);
+    snprintf(items[n].key, KEY_LEN, "%d", main_items[i].req);
+    copy_str(items[n].title, TITLE_LEN, main_items[i].title);
+    copy_str(items[n].subtitle, SUBTITLE_LEN, main_items[i].subtitle);
   }
   if (s_alert.active) {
     char clock[8];
     format_clock(alert_leave_time(), clock, sizeof(clock));
-    snprintf(v->items[n].key, KEY_LEN, "%d", REQ_ALERT);
-    copy_str(v->items[n].title, TITLE_LEN, "Leave alert");
-    snprintf(v->items[n].subtitle, SUBTITLE_LEN, "%s \u00b7 buzz at %s", s_alert.badge, clock);
+    snprintf(items[n].key, KEY_LEN, "%d", REQ_ALERT);
+    copy_str(items[n].title, TITLE_LEN, "Leave alert");
+    snprintf(items[n].subtitle, SUBTITLE_LEN, "%s \u00b7 buzz at %s", s_alert.badge, clock);
     n++;
   }
-  v->count = n;
+  view_set_items(v, items, n);
 }
 
 static void view_appear(Window *window) {
@@ -1343,13 +1513,37 @@ static void view_appear(Window *window) {
   if (v->request == REQ_NONE) {
     main_items_build(v);  // the alert row may have come or gone
   }
+#if DROP_HIDDEN_LISTS
+  if (v->dropped) {
+    v->dropped = false;
+    view_request(v);  // shows "Loading..." until the rows are back
+  }
+#endif
   view_reload(v);  // also refreshes "Buzz at" on departures
+}
+
+// Covered by another screen (or being closed).
+static void view_disappear(Window *window) {
+#if DROP_HIDDEN_LISTS
+  View *v = window_get_user_data(window);
+  if (v->request == REQ_NONE) {
+    return;  // the main menu's few rows are rebuilt on appear anyway
+  }
+  if (v->menu && v->count > 0) {
+    v->restore_row = menu_layer_get_selected_index(v->menu).row;
+  }
+  view_set_items(v, NULL, 0);
+  v->dropped = true;
+#endif
 }
 
 static void view_unload(Window *window) {
   View *v = window_get_user_data(window);
   if (v->timer) {
     app_timer_cancel(v->timer);
+  }
+  if (v->retry_timer) {
+    app_timer_cancel(v->retry_timer);
   }
   if (v->second_timer) {
     app_timer_cancel(v->second_timer);
@@ -1363,8 +1557,12 @@ static void view_unload(Window *window) {
   if (v->canvas) {
     layer_destroy(v->canvas);
   }
+  if (v->bar_icons) {
+    layer_destroy(v->bar_icons);
+  }
   layer_destroy(v->title_bar);
   window_destroy(window);
+  free(v->items);
   free(v);
 }
 
@@ -1375,6 +1573,9 @@ static View *push_view(int request, const char *header, const char *stop_id, con
     return NULL;
   }
   v->request = request;
+#if DROP_HIDDEN_LISTS
+  v->restore_row = -1;
+#endif
   copy_str(v->header, TITLE_LEN, header);
   copy_str(v->stop_id, KEY_LEN, stop_id);
   copy_str(v->route, KEY_LEN, route);
@@ -1388,6 +1589,7 @@ static View *push_view(int request, const char *header, const char *stop_id, con
   window_set_window_handlers(v->window, (WindowHandlers){
     .load = view_load,
     .appear = view_appear,
+    .disappear = view_disappear,
     .unload = view_unload,
   });
   window_stack_push(v->window, true);
@@ -1402,6 +1604,7 @@ typedef struct {
   Window *window;
   Layer *canvas;
   ActionBarLayer *action_bar;
+  Layer *bar_icons;  // Aplite: draws the action bar's icons
   Item item;  // the departure row
   int32_t stop_id;
   char route[ROUTE_LEN];
@@ -1571,19 +1774,12 @@ static void editor_load(Window *window) {
   GRect b = layer_get_bounds(root);
 
   e->action_bar = action_bar_layer_create();
-  action_bar_layer_set_background_color(e->action_bar, COLOR_BAR);
-  tint_icon(s_action_up, GColorWhite);
-  tint_icon(s_action_check, GColorWhite);
-  tint_icon(s_action_down, GColorWhite);
-  action_bar_layer_set_icon(e->action_bar, BUTTON_ID_UP, s_action_up);
-  action_bar_layer_set_icon(e->action_bar, BUTTON_ID_SELECT, s_action_check);
-  action_bar_layer_set_icon(e->action_bar, BUTTON_ID_DOWN, s_action_down);
   action_bar_layer_set_click_config_provider(e->action_bar, editor_click_config);
 
   e->canvas = layer_create(GRect(0, 0, b.size.w - ACTION_BAR_WIDTH, b.size.h));
   layer_set_update_proc(e->canvas, editor_update);
   layer_add_child(root, e->canvas);
-  action_bar_layer_add_to_window(e->action_bar, window);
+  e->bar_icons = action_bar_icons(e->action_bar, window, s_action_up, s_action_check, s_action_down);
 
 #if defined(PBL_TOUCH)
   window_set_touch_bridge_disabled(window, true);
@@ -1596,6 +1792,9 @@ static void editor_load(Window *window) {
 static void editor_unload(Window *window) {
   action_bar_layer_destroy(s_editor->action_bar);
   layer_destroy(s_editor->canvas);
+  if (s_editor->bar_icons) {
+    layer_destroy(s_editor->bar_icons);
+  }
   window_destroy(window);
   free(s_editor);
   s_editor = NULL;
