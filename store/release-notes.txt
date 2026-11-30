@@ -1,1 +1,1 @@
-First release: nearby stops, favorite routes and stops, live departures, and leave alerts.
+Adds support for the original Pebble (Pebble Classic and Pebble Steel).
