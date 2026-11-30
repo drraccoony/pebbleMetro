@@ -1,7 +1,7 @@
 {
   "name": "pebble-metro",
   "author": "rico",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "keywords": ["pebble-app", "transit", "minneapolis", "metro-transit"],
   "private": true,
   "license": "MIT",

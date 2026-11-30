@@ -10,7 +10,7 @@ var RADIUS_CHOICES_MI = [1, 2, 5, 10];  // offered on the settings page
 var DEFAULT_RADIUS_MI = 10;
 var FAVORITES_KEY = 'favorites';
 var SETTINGS_KEY = 'settings';
-var APP_VERSION = '0.1.0';
+var APP_VERSION = '0.1.1';
 
 // Must match src/c/main.c
 var REQ_NEARBY = 1;
