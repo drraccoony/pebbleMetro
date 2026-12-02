@@ -101,6 +101,23 @@ function routeShortList(stop, max) {
   return names.join(', ');
 }
 
+// "Blue SB" or "7 NB, 9 WB, 74 EB": each route with the direction it travels from this stop, so
+// the two sides of a street (or platforms with the same name) can be told apart. A route served
+// in more than one direction here (e.g. at a terminal) is listed without one.
+function routeDirectionList(stop, max) {
+  var d = load();
+  var names = stop.routes.map(function (id) {
+    var name = d.routeById[id] ? d.routeById[id].short : id;
+    var dirs = stop.dirs[id] || [];
+    var dir = dirs.length === 1 ? d.headsigns[dirs[0]].dir : '';
+    return dir ? name + ' ' + dir : name;
+  });
+  if (max && names.length > max) {
+    return names.slice(0, max).join(', ') + '…';
+  }
+  return names.join(', ');
+}
+
 // --- Geometry ---------------------------------------------------------------
 
 var COMPASS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
@@ -171,7 +188,7 @@ function buildPayload(records, limits) {
 }
 
 function stopRecord(s, here, maxRoutes) {
-  var sub = routeShortList(s, maxRoutes);
+  var sub = routeDirectionList(s, maxRoutes);
   if (here) {
     var d = distanceAndBearing(here.lat, here.lon, s.lat, s.lon);
     sub = formatMiles(d.miles) + ' ' + d.dir + (sub ? ' · ' + sub : '');
@@ -265,6 +282,7 @@ module.exports = {
   routeColor: routeColor,
   directionText: directionText,
   routeShortList: routeShortList,
+  routeDirectionList: routeDirectionList,
   distanceAndBearing: distanceAndBearing,
   nearbyStops: nearbyStops,
   formatMiles: formatMiles,

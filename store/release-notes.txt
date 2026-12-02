@@ -1,1 +1,1 @@
-Adds support for the original Pebble (Pebble Classic and Pebble Steel).
+Nearby and favorite stops now show each route's direction ("Blue NB", "7 SB"), so stops with the same name on opposite sides of the street are easy to tell apart.

@@ -90,6 +90,30 @@ test('routeShortList', () => {
   assert.equal(T.routeShortList(s, 2), s.routes.slice(0, 2).map((id) => d.routeById[id].short).join(', ') + '…');
 });
 
+test('routeDirectionList', async (t) => {
+  await t.test('tells apart same-named stops on opposite sides', () => {
+    // 46th St Station: the Blue Line's NB and SB platforms share a name.
+    const nb = d.stops.find((x) => x.name === '46th St Station' && x.routes.includes('901') &&
+      d.headsigns[x.dirs['901'][0]].dir === 'NB');
+    const sb = d.stops.find((x) => x.name === '46th St Station' && x.routes.includes('901') &&
+      d.headsigns[x.dirs['901'][0]].dir === 'SB');
+    assert.ok(nb && sb);
+    assert.equal(T.routeDirectionList(nb), 'Blue NB');
+    assert.equal(T.routeDirectionList(sb), 'Blue SB');
+  });
+
+  await t.test('leaves out the direction for a route served both ways', () => {
+    const s = d.stops.find((x) => x.routes.length === 1 && x.dirs[x.routes[0]].length > 1);
+    assert.equal(T.routeDirectionList(s), d.routeById[s.routes[0]].short);
+  });
+
+  await t.test('truncates like routeShortList', () => {
+    const s = d.stops.find((x) => x.routes.length > 3);
+    assert.ok(T.routeDirectionList(s, 2).endsWith('…'));
+    assert.equal(T.routeDirectionList(s, 2).split(', ').length, 2);
+  });
+});
+
 test('distanceAndBearing', async (t) => {
   await t.test('is zero for the same point', () => {
     assert.equal(T.distanceAndBearing(44.97, -93.26, 44.97, -93.26).miles, 0);
@@ -200,7 +224,7 @@ test('stopRecord', () => {
   const [id, name, sub] = T.stopRecord(s);
   assert.equal(id, s.id);
   assert.equal(name, s.name);
-  assert.equal(sub, T.routeShortList(s));
+  assert.equal(sub, T.routeDirectionList(s));
 
   const near = T.stopRecord(s, { lat: s.lat, lon: s.lon });
   assert.match(near[2], /^0 ft [A-Z]+ · /);
