@@ -72,6 +72,17 @@ enum { TYPE_ITEMS = 1, TYPE_ERROR = 2, TYPE_READY = 3 };
 #define LIVE_ICON_SIZE 16
 #define PAD 5
 
+// Round and narrow (144 px) screens put a departure's destination on its own line under the
+// badge and time; wider rectangular screens fit it beside them.
+#if !defined(PBL_DISPLAY_WIDTH)
+#error "PBL_DISPLAY_WIDTH is not defined"
+#endif
+#if defined(PBL_ROUND) || PBL_DISPLAY_WIDTH < 180
+#define COMPACT_DEPARTURES 1
+#else
+#define COMPACT_DEPARTURES 0
+#endif
+
 #define PERSIST_ALERT 1
 #define PERSIST_WALK_BASE 0x10000000  // + stop id: remembered walk minutes per stop
 #define DEFAULT_WALK_MIN 5
@@ -634,7 +645,7 @@ static int16_t badge_width(GRect cell) {
   return cell.size.w < 180 ? 36 : 44;
 }
 
-#if defined(PBL_ROUND)
+#if COMPACT_DEPARTURES
 static int16_t text_width(const char *text, const char *font_key, int16_t max_w) {
   return graphics_text_layout_get_content_size(text, fonts_get_system_font(font_key), GRect(0, 0, max_w, 40),
                                                GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft).w;
@@ -664,13 +675,16 @@ static void draw_bus_header(GContext *ctx, int16_t w, int16_t y, const Item *it,
 #endif
 }
 
-#if defined(PBL_ROUND)
-// Round list rows: everything centered, so rows above and below the (centered) selection keep
-// their text clear of the curved edges.
-static void round_text_color(GContext *ctx, const Layer *cell, bool secondary) {
+#if COMPACT_DEPARTURES
+static void row_text_color(GContext *ctx, const Layer *cell, bool secondary) {
   bool hl = menu_cell_layer_is_highlighted(cell);
   graphics_context_set_text_color(ctx, hl ? GColorWhite : secondary ? COLOR_SECONDARY : GColorBlack);
 }
+#endif
+
+#if defined(PBL_ROUND)
+// Round list rows: everything centered, so rows above and below the (centered) selection keep
+// their text clear of the curved edges.
 
 // [lead] title on the first line (lead: icon or badge, lead_w wide), subtitle centered below.
 static void round_row(GContext *ctx, const Layer *cell, const Item *it, GBitmap *icon,
@@ -688,9 +702,9 @@ static void round_row(GContext *ctx, const Layer *cell, const Item *it, GBitmap 
   } else if (badge) {
     draw_badge(ctx, GRect(x, 3, lead_w, BADGE_HEIGHT), it, hl);
   }
-  round_text_color(ctx, cell, false);
+  row_text_color(ctx, cell, false);
   draw_text(ctx, it->title, font, GRect(x + lead_w + gap, icon ? -3 : -1, tw + 2, 30), GTextAlignmentLeft);
-  round_text_color(ctx, cell, !subtitle_bold);
+  row_text_color(ctx, cell, !subtitle_bold);
   draw_text(ctx, subtitle, subtitle_bold ? FONT_KEY_GOTHIC_14_BOLD : FONT_KEY_GOTHIC_14,
             GRect(ROUND_INSET, icon ? 27 : 25, b.size.w - 2 * ROUND_INSET, 18), GTextAlignmentCenter);
 }
@@ -698,12 +712,12 @@ static void round_row(GContext *ctx, const Layer *cell, const Item *it, GBitmap 
 static void round_lines(GContext *ctx, const Layer *cell, const char *a, const char *b2, const char *c) {
   GRect b = layer_get_bounds(cell);
   const int16_t x = ROUND_INSET, w = b.size.w - 2 * ROUND_INSET;
-  round_text_color(ctx, cell, false);
+  row_text_color(ctx, cell, false);
   draw_text(ctx, a, FONT_KEY_GOTHIC_24_BOLD, GRect(x, -3, w, 28), GTextAlignmentCenter);
-  round_text_color(ctx, cell, !c);
+  row_text_color(ctx, cell, !c);
   draw_text(ctx, b2, FONT_KEY_GOTHIC_18, GRect(x, 22, w, 22), GTextAlignmentCenter);
   if (c) {
-    round_text_color(ctx, cell, true);
+    row_text_color(ctx, cell, true);
     draw_text(ctx, c, FONT_KEY_GOTHIC_18, GRect(x, 40, w, 22), GTextAlignmentCenter);
   }
 }
@@ -734,12 +748,13 @@ static void draw_badge_row(GContext *ctx, const Layer *cell, const Item *it, int
   }
 }
 
-// [badge] Destination / direction ............ 11 min ((•)
+// Wide:   [badge] Destination / direction ...... 11 min ((•)
+// Narrow: [badge] WB ...... 11 min ((•)      Round: [badge] 11 min ((•)  (centered)
+//         Destination                                    Destination
 static void draw_departure(GContext *ctx, const Layer *cell, const View *v, const Item *it) {
   GRect b = layer_get_bounds(cell);
   bool hl = menu_cell_layer_is_highlighted(cell);
   bool live = it->key[0] == 'L';
-  const int16_t time_w = 40;  // fits "min" plus the live icon beside it
 
   // The bus a leave alert is set for says when it will buzz.
   char buzz[24];
@@ -752,14 +767,8 @@ static void draw_departure(GContext *ctx, const Layer *cell, const View *v, cons
     snprintf(buzz, sizeof(buzz), "Buzz at %s", clock);
     override = buzz;
   }
-#if !defined(PBL_ROUND)
-  draw_badge_row(ctx, cell, it, time_w, override);
-#endif
 
-  int16_t x = b.size.w - PAD - time_w;
-  graphics_context_set_text_color(ctx, hl ? GColorWhite : GColorBlack);
-
-  // "11 Min" -> big "11" over a small "min"; "Due" and clock times ("12:42") as they are.
+  // "11 Min" -> big "11" with a small "min"; "Due" and clock times ("12:42") as they are.
   // Live-format times are recomputed from the departure time so they count down between
   // refreshes and match the departure screen.
   const char *suffix = strstr(it->detail, " Min");
@@ -773,65 +782,82 @@ static void draw_departure(GContext *ctx, const Layer *cell, const View *v, cons
       snprintf(computed, sizeof(computed), "%d", mins);
     }
   }
+  char num[12];
+  if (suffix && computed[0]) {
+    copy_str(num, sizeof(num), computed);
+  } else if (suffix) {
+    copy_field(num, sizeof(num), it->detail, suffix - it->detail);
+  } else {
+    copy_str(num, sizeof(num), computed[0] ? computed : it->detail);
+  }
+
+#if COMPACT_DEPARTURES
+  const int16_t bw = badge_width(b), gap = 6;
+  int16_t num_w = text_width(num, FONT_KEY_GOTHIC_24_BOLD, b.size.w);
+  int16_t min_w = suffix ? text_width("min", FONT_KEY_GOTHIC_18, 40) + 3 : 0;
+  int16_t icon_w = live && s_live_icon ? LIVE_ICON_SIZE + 4 : 0;
 #if defined(PBL_ROUND)
-  {
-    // [badge] 24 min ((•)   centered, with the destination (or "Buzz at") below
-    char num[12];
-    if (suffix && computed[0]) {
-      copy_str(num, sizeof(num), computed);
-    } else if (suffix) {
-      copy_field(num, sizeof(num), it->detail, suffix - it->detail);
-    } else {
-      copy_str(num, sizeof(num), computed[0] ? computed : it->detail);
-    }
-    const int16_t bw = badge_width(b), gap = 6;
-    int16_t num_w = text_width(num, FONT_KEY_GOTHIC_24_BOLD, b.size.w);
-    int16_t min_w = suffix ? text_width("min", FONT_KEY_GOTHIC_18, 40) + 3 : 0;
-    int16_t icon_w = live && s_live_icon ? LIVE_ICON_SIZE + 4 : 0;
-    int16_t gx = (b.size.w - (bw + gap + num_w + min_w + icon_w)) / 2;
-    draw_badge(ctx, GRect(gx, 4, bw, BADGE_HEIGHT), it, hl);
-    gx += bw + gap;
-    round_text_color(ctx, cell, false);
-    draw_text(ctx, num, FONT_KEY_GOTHIC_24_BOLD, GRect(gx, -2, num_w + 2, 28), GTextAlignmentLeft);
-    gx += num_w;
-    if (suffix) {
-      round_text_color(ctx, cell, true);
-      draw_text(ctx, "min", FONT_KEY_GOTHIC_18, GRect(gx + 3, 4, min_w, 22), GTextAlignmentLeft);
-      gx += min_w;
-    }
-    if (icon_w) {
-      draw_icon(ctx, s_live_icon, GRect(gx + 4, 7, LIVE_ICON_SIZE, LIVE_ICON_SIZE), hl ? GColorWhite : COLOR_HIGHLIGHT);
-    }
-    round_text_color(ctx, cell, !override);
-    draw_text(ctx, override ? override : it->title, override ? FONT_KEY_GOTHIC_14_BOLD : FONT_KEY_GOTHIC_14,
-              GRect(ROUND_INSET, 28, b.size.w - 2 * ROUND_INSET, 18), GTextAlignmentCenter);
-    return;
+  int16_t gx = (b.size.w - (bw + gap + num_w + min_w + icon_w)) / 2;
+  draw_badge(ctx, GRect(gx, 4, bw, BADGE_HEIGHT), it, hl);
+  gx += bw + gap;
+#else
+  draw_badge(ctx, GRect(PAD, 4, bw, BADGE_HEIGHT), it, hl);
+  int16_t gx = b.size.w - PAD - (num_w + min_w + icon_w);
+  // "Westbound" -> "WB" in the gap between the badge and the time.
+  size_t dir_len = strlen(it->subtitle);
+  if (dir_len > 5 && strcmp(it->subtitle + dir_len - 5, "bound") == 0) {
+    char dir[3] = { it->subtitle[0], 'B', '\0' };
+    int16_t dx = PAD + bw + gap;
+    row_text_color(ctx, cell, true);
+    draw_text(ctx, dir, FONT_KEY_GOTHIC_18_BOLD, GRect(dx, 2, gx - dx - 2, 22), GTextAlignmentLeft);
   }
 #endif
+  row_text_color(ctx, cell, false);
+  draw_text(ctx, num, FONT_KEY_GOTHIC_24_BOLD, GRect(gx, -2, num_w + 2, 28), GTextAlignmentLeft);
+  gx += num_w;
+  if (suffix) {
+    row_text_color(ctx, cell, true);
+    draw_text(ctx, "min", FONT_KEY_GOTHIC_18, GRect(gx + 3, 4, min_w, 22), GTextAlignmentLeft);
+    gx += min_w;
+  }
+  if (icon_w) {
+    draw_icon(ctx, s_live_icon, GRect(gx + 4, 7, LIVE_ICON_SIZE, LIVE_ICON_SIZE), hl ? GColorWhite : COLOR_HIGHLIGHT);
+  }
+#if defined(PBL_ROUND)
+  row_text_color(ctx, cell, !override);
+  draw_text(ctx, override ? override : it->title, override ? FONT_KEY_GOTHIC_14_BOLD : FONT_KEY_GOTHIC_14,
+            GRect(ROUND_INSET, 28, b.size.w - 2 * ROUND_INSET, 18), GTextAlignmentCenter);
+#else
+  if (override) {
+    graphics_context_set_text_color(ctx, hl ? GColorWhite : COLOR_HIGHLIGHT);
+  } else {
+    row_text_color(ctx, cell, false);
+  }
+  draw_text(ctx, override ? override : it->title, FONT_KEY_GOTHIC_18_BOLD, GRect(PAD, 24, b.size.w - 2 * PAD, 22),
+            GTextAlignmentLeft);
+#endif
+#else
+  const int16_t time_w = 40;  // fits "min" plus the live icon beside it
+  draw_badge_row(ctx, cell, it, time_w, override);
+  int16_t x = b.size.w - PAD - time_w;
+  graphics_context_set_text_color(ctx, hl ? GColorWhite : GColorBlack);
   int16_t icon_y;
   if (suffix) {
-    char num[8];
-    if (computed[0]) {
-      copy_str(num, sizeof(num), computed);
-    } else {
-      copy_field(num, sizeof(num), it->detail, suffix - it->detail);
-    }
     draw_text(ctx, num, FONT_KEY_GOTHIC_28_BOLD, GRect(x, -5, time_w, 32), GTextAlignmentRight);
     graphics_context_set_text_color(ctx, hl ? GColorWhite : COLOR_SECONDARY);
     draw_text(ctx, "min", FONT_KEY_GOTHIC_14, GRect(x, 27, time_w, 18), GTextAlignmentRight);
     icon_y = 30;
   } else {
-    draw_text(ctx, computed[0] ? computed : it->detail, FONT_KEY_GOTHIC_18_BOLD, GRect(x - 8, 2, time_w + 8, 22),
-              GTextAlignmentRight);
+    draw_text(ctx, num, FONT_KEY_GOTHIC_18_BOLD, GRect(x - 8, 2, time_w + 8, 22), GTextAlignmentRight);
     icon_y = 27;
   }
-
   if (live && s_live_icon) {
     // Bottom-left of the time column, beside "min".
     int16_t icon_x = suffix ? b.size.w - PAD - 22 - LIVE_ICON_SIZE : b.size.w - PAD - LIVE_ICON_SIZE;
     draw_icon(ctx, s_live_icon, GRect(icon_x, icon_y, LIVE_ICON_SIZE, LIVE_ICON_SIZE),
               hl ? GColorWhite : COLOR_HIGHLIGHT);
   }
+#endif
 }
 
 // Title over a gray subtitle (stop lists).

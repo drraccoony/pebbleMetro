@@ -1,1 +1,1 @@
-Nearby and favorite stops now show each route's direction ("Blue NB", "7 SB"), so stops with the same name on opposite sides of the street are easy to tell apart.
+Departures fit better on 144-pixel screens (Pebble Classic, Pebble 2, Pebble Time): the destination gets its own line instead of being cut off.
