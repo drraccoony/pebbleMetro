@@ -4,13 +4,17 @@
 // messaging, location, storage and network.
 
 var T = require('./transit');
+var F = require('./fleet');
 
 var NEXTRIP_URL = 'https://svc.metrotransit.org/nextrip/';
+var VEHICLES_URL = 'https://svc.metrotransit.org/mtgtfs/vehiclepositions.pb';
+var VEHICLES_MAX_AGE_MS = 20000;  // the feed updates every 5 s; departures refresh every 30 s
+var VEHICLES_TIMEOUT_MS = 8000;   // past this, departures go out without vehicles
 var RADIUS_CHOICES_MI = [1, 2, 5, 10];  // offered on the settings page
 var DEFAULT_RADIUS_MI = 10;
 var FAVORITES_KEY = 'favorites';
 var SETTINGS_KEY = 'settings';
-var APP_VERSION = '0.1.3';
+var APP_VERSION = '0.1.5';
 
 // Must match src/c/main.c
 var REQ_NEARBY = 1;
@@ -24,12 +28,16 @@ var TYPE_READY = 3;
 
 // --- Settings and favorites ---------------------------------------------------
 
+// powerUser: show each bus's fleet number and model on the watch.
 function loadSettings() {
-  var settings = { radius: DEFAULT_RADIUS_MI };
+  var settings = { radius: DEFAULT_RADIUS_MI, powerUser: false };
   try {
     var saved = JSON.parse(localStorage.getItem(SETTINGS_KEY));
     if (saved && RADIUS_CHOICES_MI.indexOf(saved.radius) >= 0) {
       settings.radius = saved.radius;
+    }
+    if (saved && typeof saved.powerUser === 'boolean') {
+      settings.powerUser = saved.powerUser;
     }
   } catch (e) { /* defaults */ }
   return settings;
@@ -40,6 +48,9 @@ function saveSettings(input) {
   var radius = Number(input && input.radius);
   if (RADIUS_CHOICES_MI.indexOf(radius) >= 0) {
     settings.radius = radius;
+  }
+  if (input && typeof input.powerUser === 'boolean') {
+    settings.powerUser = input.powerUser;
   }
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
   return settings;
@@ -170,23 +181,72 @@ function handleRouteStops(seq, routeId) {
   }, true);
 }
 
-function handleDepartures(seq, stopId, routeId) {
+// --- Vehicles (power user) -----------------------------------------------------
+
+var vehicleCache = { at: 0, byTrip: null };
+var vehicleWaiters = null;  // callbacks waiting on a fetch in progress
+
+// Calls back with {tripId: fleet number}, or null if the feed can't be had right now. Shared by
+// every departures screen for VEHICLES_MAX_AGE_MS: the feed is ~85 KB.
+function getVehicles(callback) {
+  if (vehicleCache.byTrip && Date.now() - vehicleCache.at < VEHICLES_MAX_AGE_MS) {
+    callback(vehicleCache.byTrip);
+    return;
+  }
+  if (vehicleWaiters) {
+    vehicleWaiters.push(callback);
+    return;
+  }
+  vehicleWaiters = [callback];
+  var done = function (byTrip) {
+    if (byTrip) {
+      vehicleCache = { at: Date.now(), byTrip: byTrip };
+    }
+    var waiters = vehicleWaiters;
+    vehicleWaiters = null;
+    waiters.forEach(function (cb) { cb(byTrip); });
+  };
   var xhr = new XMLHttpRequest();
-  xhr.open('GET', NEXTRIP_URL + stopId, true);
-  xhr.timeout = 15000;
+  xhr.open('GET', VEHICLES_URL, true);
+  xhr.responseType = 'arraybuffer';
+  xhr.timeout = VEHICLES_TIMEOUT_MS;
   xhr.onload = function () {
-    if (xhr.status !== 200) {
-      sendError(seq, 'NexTrip error ' + xhr.status);
+    if (xhr.status !== 200 || !xhr.response || !xhr.response.byteLength) {
+      console.log('Vehicle feed: status ' + xhr.status + ', no binary response');
+      done(null);
       return;
     }
-    var data;
     try {
-      data = JSON.parse(xhr.responseText);
+      done(F.parseVehiclePositions(new Uint8Array(xhr.response)));
     } catch (e) {
-      sendError(seq, 'Bad response from NexTrip');
+      console.log('Vehicle feed: ' + e.message);
+      done(null);
+    }
+  };
+  xhr.onerror = xhr.ontimeout = function () {
+    done(null);
+  };
+  xhr.send();
+}
+
+// --- Departures ---------------------------------------------------------------
+
+function handleDepartures(seq, stopId, routeId) {
+  // In power user mode, fetch the vehicle feed alongside NexTrip and send once both are in.
+  // Departures still go out if the feed fails, just without vehicles.
+  var pending = loadSettings().powerUser ? 2 : 1;
+  var byTrip = null;
+  var departures = null;
+  var failed = false;
+  var fail = function (text) {
+    failed = true;
+    sendError(seq, text);
+  };
+  var finish = function () {
+    if (--pending > 0 || failed) {
       return;
     }
-    var records = T.departureRecords(data.departures, routeId);
+    var records = T.departureRecords(departures, routeId, byTrip);
     if (records.length === 0) {
       var route = routeId && T.load().routeById[routeId];
       sendError(seq, 'No upcoming ' + (route ? route.label + ' ' : '') + 'departures');
@@ -194,8 +254,33 @@ function handleDepartures(seq, stopId, routeId) {
     }
     sendItems(seq, records);
   };
+  if (pending === 2) {
+    getVehicles(function (v) {
+      byTrip = v;
+      finish();
+    });
+  }
+
+  var xhr = new XMLHttpRequest();
+  xhr.open('GET', NEXTRIP_URL + stopId, true);
+  xhr.timeout = 15000;
+  xhr.onload = function () {
+    if (xhr.status !== 200) {
+      fail('NexTrip error ' + xhr.status);
+      return;
+    }
+    var data;
+    try {
+      data = JSON.parse(xhr.responseText);
+    } catch (e) {
+      fail('Bad response from NexTrip');
+      return;
+    }
+    departures = data.departures;
+    finish();
+  };
   xhr.onerror = xhr.ontimeout = function () {
-    sendError(seq, 'No connection');
+    fail('No connection');
   };
   xhr.send();
 }

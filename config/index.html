@@ -201,6 +201,18 @@
         <div class="segmented" id="radius" role="group" aria-label="Search radius"></div>
       </div>
       <div class="card">
+        <div class="card-head"><h2>Power user</h2></div>
+        <ul>
+          <label class="row">
+            <div class="txt">
+              <div class="name">Show bus numbers</div>
+              <div class="meta">The countdown screen shows which bus is coming, by fleet number, and its model when known. Uses more data: about 85&nbsp;KB per refresh.</div>
+            </div>
+            <span class="switch"><input type="checkbox" id="powerUser" aria-label="Show bus numbers"><span></span></span>
+          </label>
+        </ul>
+      </div>
+      <div class="card">
         <div class="card-head"><h2>On your watch</h2></div>
         <ul class="tips">
           <li><b>Open it with one press:</b> on your watch, go to <b>Settings &rsaquo; Quick Launch</b>, pick a button, and choose <b>MN Metro Bus</b>. Holding that button on your watchface opens the app.</li>
@@ -446,7 +458,18 @@
   $('routeQuery').addEventListener('input', renderRoutes);
 
   // --- Settings ---
+  function saveSettings() {
+    call({ cmd: 'saveSettings', settings: state.settings }).then(function () { toast('Saved'); })
+      .catch(function (err) { toast('Not saved: ' + err.message); });
+  }
+
+  $('powerUser').addEventListener('change', function () {
+    state.settings.powerUser = $('powerUser').checked;
+    saveSettings();
+  });
+
   function renderSettings() {
+    $('powerUser').checked = !!state.settings.powerUser;
     var seg = $('radius');
     seg.textContent = '';
     state.radiusChoices.forEach(function (mi) {
@@ -455,8 +478,7 @@
         onclick: function () {
           state.settings.radius = mi;
           renderSettings();
-          call({ cmd: 'saveSettings', settings: state.settings }).then(function () { toast('Saved'); })
-            .catch(function (err) { toast('Not saved: ' + err.message); });
+          saveSettings();
         }
       }));
     });
@@ -473,7 +495,7 @@
     call({ cmd: 'get' }).then(function (reply) {
       state.favorites = reply.favorites;
       state.routes = reply.routes;
-      state.settings = reply.settings || { radius: 10 };
+      state.settings = reply.settings || { radius: 10, powerUser: false };
       state.radiusChoices = reply.radiusChoices || [1, 2, 5, 10];
       reply.favoriteStops.forEach(function (s) { state.stopInfo[s.id] = s; });
       $('version').textContent = reply.version || '';

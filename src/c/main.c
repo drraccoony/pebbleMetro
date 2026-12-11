@@ -11,12 +11,14 @@
 //   phone -> watch: Type=TYPE_ITEMS|TYPE_ERROR, Seq=<echoed>, Payload=<text>
 //                   Type=TYPE_READY when PebbleKit JS starts
 //     Items are '\n'-separated records of '\t'-separated fields:
-//       key, title, subtitle[, detail[, badge[, color]]]
+//       key, title, subtitle[, detail[, badge[, color[, vehicle, model]]]]
 //     key:    stop id or route id; on departures "<L|S><unix time>:<trip id>", where L marks a
 //             live (GPS-tracked) time and S a scheduled one
 //     detail: route stops: distance (third line); departures: "5 Min" / "Due" / "12:42"
 //     badge:  route label drawn in a colored pill ("Blue", "21")
 //     color:  badge color "RRGGBB" + 'k' (dark text) or 'w' (light text)
+//     vehicle, model: departures in power user mode, when the bus is known: its fleet number
+//             ("8141") and model ("2021 New Flyer XD60", or empty when unknown)
 // ---------------------------------------------------------------------------
 enum {
   REQ_NONE = 0,  // main menu: static, no phone request
@@ -38,6 +40,7 @@ enum { TYPE_ITEMS = 1, TYPE_ERROR = 2, TYPE_READY = 3 };
 #define TITLE_LEN 32
 #define SUBTITLE_LEN 40
 #define DETAIL_LEN 16
+#define MODEL_LEN 28
 #define INBOX_SIZE 1100
 #else
 #define MAX_ITEMS 16
@@ -45,11 +48,13 @@ enum { TYPE_ITEMS = 1, TYPE_ERROR = 2, TYPE_READY = 3 };
 #define TITLE_LEN 40
 #define SUBTITLE_LEN 56
 #define DETAIL_LEN 32
+#define MODEL_LEN 32
 #define INBOX_SIZE 2048
 #endif
 #define ROUTE_LEN 12
 #define TRIP_LEN 16
 #define BADGE_LEN 8
+#define VEHICLE_LEN 10
 #define STATUS_LEN 96
 // Aplite: a list screen covered by another one frees its rows and fetches them again when it's
 // back on top, so only the visible screen holds a list.
@@ -104,6 +109,8 @@ typedef struct {
   char badge[BADGE_LEN];
   GColor badge_color;
   bool badge_dark_text;
+  char vehicle[VEHICLE_LEN];  // fleet number, power user mode only
+  char model[MODEL_LEN];
 } Item;
 
 typedef struct {
@@ -249,11 +256,11 @@ static Item *parse_items(const char *payload, int *count) {
       line_end = p + strlen(p);
     }
 
-    const char *fields[6] = {"", "", "", "", "", ""};
-    size_t lens[6] = {0, 0, 0, 0, 0, 0};
+    const char *fields[8] = {"", "", "", "", "", "", "", ""};
+    size_t lens[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int nf = 0;
     const char *f = p;
-    while (nf < 6 && f <= line_end) {
+    while (nf < 8 && f <= line_end) {
       const char *tab = f;
       while (tab < line_end && *tab != '\t') {
         tab++;
@@ -271,6 +278,8 @@ static Item *parse_items(const char *payload, int *count) {
     copy_field(it->detail, DETAIL_LEN, fields[3], lens[3]);
     copy_field(it->badge, BADGE_LEN, fields[4], lens[4]);
     parse_color(fields[5], lens[5], it);
+    copy_field(it->vehicle, VEHICLE_LEN, fields[6], lens[6]);
+    copy_field(it->model, MODEL_LEN, fields[7], lens[7]);
 
     p = *line_end ? line_end + 1 : line_end;
   }
@@ -1063,6 +1072,7 @@ static void detail_sync(View *v) {
 
 #define RING_SCALE_SECS (60 * 60)  // a full ring = an hour away
 #define RING_THICKNESS 9
+#define VEHICLE_LINE_HEIGHT 16
 #define COLOR_TRACK PBL_IF_COLOR_ELSE(GColorLightGray, GColorBlack)
 
 // The route color, unless it's too pale to show on white (e.g. Gold, light blue).
@@ -1181,7 +1191,7 @@ static void detail_update(Layer *layer, GContext *ctx) {
 #if !defined(PBL_PLATFORM_APLITE)
   if (tall) {
     // Ring with the number and unit centered inside it.
-    int16_t d = b.size.h - y - 48;  // leave room for the status lines below
+    int16_t d = b.size.h - y - 48 - (it->vehicle[0] ? VEHICLE_LINE_HEIGHT : 0);  // room for the lines below
     if (d > w - 2 * PAD) d = w - 2 * PAD;
     GRect ring = GRect((w - d) / 2, y, d, d);
     draw_ring(ctx, ring, v, secs, accent);
@@ -1242,8 +1252,45 @@ static void detail_update(Layer *layer, GContext *ctx) {
                      GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
   y += 20;
 
+  // Which bus it is (power user mode). Short screens can't fit it and a leave alert both: the
+  // alert wins.
+  bool alert = s_alert.active && !v->detail_gone && alert_matches(atoi(v->stop_id), v->detail_trip);
+  if (it->vehicle[0] && b.size.h - y >= VEHICLE_LINE_HEIGHT + (alert ? 22 : 0)) {
+    char bus[VEHICLE_LEN + MODEL_LEN + 12];
+#if defined(PBL_ROUND)
+    // This low on a round screen the circle is narrow: fit the line to its width at this height.
+    const int16_t radius = (w + ACTION_BAR_WIDTH) / 2;
+    const int16_t dy = TITLE_BAR_HEIGHT + y + 10 - radius;
+    const int32_t sq = (int32_t)radius * radius - (int32_t)dy * dy;
+    int16_t half = 0;
+    while ((int32_t)(half + 1) * (half + 1) <= sq) {
+      half++;
+    }
+    half -= 4;
+    const int16_t left = radius - half, right = radius + half < w ? radius + half : w;
+    const GRect r = GRect(left, y, right - left, 18);
+#else
+    const GRect r = GRect(2, y, w - 4, 18);
+#endif
+    GFont font = fonts_get_system_font(FONT_KEY_GOTHIC_14);
+    snprintf(bus, sizeof(bus), it->model[0] ? "Bus %s · %s" : "Bus %s", it->vehicle, it->model);
+    // Too wide ("Bus 8141 · 2021 New Flyer XD60" on a 144 px screen): drop "Bus" and the
+    // model year ("8141 · New Flyer XD60"), and let the ellipsis take what's still too long.
+    if (it->model[0] && graphics_text_layout_get_content_size(bus, font, GRect(0, 0, 400, 18),
+        GTextOverflowModeFill, GTextAlignmentLeft).w > r.size.w) {
+      const char *model = it->model;
+      if (strlen(model) > 5 && model[4] == ' ' && model[0] >= '1' && model[0] <= '2') {
+        model += 5;  // "2021 "
+      }
+      snprintf(bus, sizeof(bus), "%s · %s", it->vehicle, model);
+    }
+    graphics_context_set_text_color(ctx, COLOR_SECONDARY);
+    graphics_draw_text(ctx, bus, font, r, GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+    y += VEHICLE_LINE_HEIGHT;
+  }
+
   // Leave alert, if one is set for this bus
-  if (s_alert.active && !v->detail_gone && alert_matches(atoi(v->stop_id), v->detail_trip)) {
+  if (alert) {
     char buzz[24], at[8];
     format_clock(alert_leave_time(), at, sizeof(at));
     snprintf(buzz, sizeof(buzz), "Buzz at %s", at);
