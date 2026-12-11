@@ -1,1 +1,1 @@
-Departures fit better on 144-pixel screens (Pebble Classic, Pebble 2, Pebble Time): the destination gets its own line instead of being cut off.
+New Power user mode: turn on "Show bus numbers" in the app's settings on your phone, and the countdown screen shows which bus is coming, with its fleet number and model (for example "Bus 8141 · 2021 New Flyer XD60"). Covers Metro Transit and the suburban agencies; bus models come from Pantograph's fleet list.
