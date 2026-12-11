@@ -21,6 +21,8 @@ This is an unofficial app. It isn't affiliated with or endorsed by Metro Transit
 - Favorite stops and routes, set up from the app's settings page in the Pebble phone app
 - Live departures from NexTrip, refreshed every 30 seconds, with an icon on GPS-tracked times
 - A countdown screen for a single bus
+- Power user mode (a toggle in the settings page) shows which bus is coming on the countdown
+  screen: its fleet number and, where known, its model ("Bus 8141 · 2021 New Flyer XD60")
 - Leave alerts: set your walk time and the watch buzzes when it's time to go, even if the app
   is closed
 - Touch support on Pebble Time 2 and Pebble Round 2, plus layouts for round screens
@@ -58,11 +60,14 @@ pebble install --phone <PHONE_IP>           # install on a real watch
 - `src/pkjs/index.js`: runs on the phone. It handles messages from the watch and the settings
   page, location, favorites and calls to NexTrip
   (`https://svc.metrotransit.org/nextrip/{stop_id}`, no API key needed).
+- `src/pkjs/fleet.js`: power user mode. It reads which bus runs each trip from Metro Transit's
+  GTFS-realtime vehicle feed (protobuf, decoded by hand) and looks up its model in `FLEET`, a
+  table of fleet number ranges.
 - `src/pkjs/transit.js`: the phone-side logic that doesn't need the phone: stop search,
   distances, route badges and turning NexTrip responses into rows for the watch.
 - `src/pkjs/stops.js`: every stop and route, generated from Metro Transit's GTFS feed.
 - `config/index.html`: the settings page, bundled with the app.
-- `test/`: unit tests for `transit.js`.
+- `test/`: unit tests for `transit.js` and `fleet.js`.
 - `tools/`: scripts to rebuild the stop list, icons, store screenshots and banner.
 
 ### Tests
@@ -117,7 +122,15 @@ Heads up: `pebble publish` in pebble-tool 5.3.0 makes a release public immediate
 ## Data
 
 Departure times come from Metro Transit's NexTrip API. Stop and route data come from
-[Metro Transit's GTFS feed](https://svc.metrotransit.org/mtgtfs/gtfs.zip).
+[Metro Transit's GTFS feed](https://svc.metrotransit.org/mtgtfs/gtfs.zip). In power user mode,
+bus numbers come from its
+[GTFS-realtime vehicle feed](https://svc.metrotransit.org/mtgtfs/vehiclepositions.pb).
+Metro Transit doesn't publish bus models, so those come from the `FLEET` table in
+`src/pkjs/fleet.js`, built from [Pantograph](https://www.pantographapp.com/minneapolis/vehicles)'s
+Minneapolis vehicle list. It covers Metro Transit and the suburban agencies, about 97% of the
+buses in the feed in December 2026; buses outside it show only their number. To add a series,
+add its `[first, last, 'year make model']` range there; the tests check that ranges don't
+overlap and that names fit on the watch.
 
 ## Contributing
 

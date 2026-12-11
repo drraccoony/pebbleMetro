@@ -3,6 +3,7 @@
 // test/ can run it under plain Node.
 
 var DATA = require('./stops');
+var F = require('./fleet');
 
 var MAX_ITEMS = 16;            // watch shows at most this many rows
 var MAX_STOPS = 12;            // nearby / route-stop lists
@@ -169,8 +170,9 @@ function clean(s) {
   return String(s === undefined || s === null ? '' : s).replace(/[\t\n]/g, ' ');
 }
 
-// Records are [key, title, subtitle, detail?, badge?, color?]; stop before overflowing the watch
-// inbox. How the watch uses detail/badge/color depends on the screen (see src/c/main.c).
+// Records are [key, title, subtitle, detail?, badge?, color?, vehicle?, model?]; stop before
+// overflowing the watch inbox. How the watch uses the fields depends on the screen (see
+// src/c/main.c).
 // limits: {maxItems, budget} for watches smaller than the default (APLITE_LIMITS).
 function buildPayload(records, limits) {
   var maxItems = limits ? limits.maxItems : MAX_ITEMS;
@@ -196,8 +198,10 @@ function stopRecord(s, here, maxRoutes) {
   return [s.id, s.name, sub];
 }
 
-// NexTrip departures -> watch records, optionally only routeId's.
-function departureRecords(departures, routeId) {
+// NexTrip departures -> watch records, optionally only routeId's. With byTrip ({tripId: fleet
+// number}, from fleet.parseVehiclePositions) a departure whose bus is known gets two more fields:
+// its fleet number and model (power user mode).
+function departureRecords(departures, routeId, byTrip) {
   var routeById = load().routeById;
   var deps = departures || [];
   if (routeId) {
@@ -211,7 +215,9 @@ function departureRecords(departures, routeId) {
     // The watch draws a signal icon for live times and uses time + trip for leave alerts.
     // departure_text is "5 Min" / "Due" for live times, a clock time ("12:42") otherwise.
     var key = (d.actual ? 'L' : 'S') + (d.departure_time || 0) + ':' + (d.trip_id || '');
-    return [key, d.description || direction, direction, d.departure_text || '', badge, routeColor(r)];
+    var rec = [key, d.description || direction, direction, d.departure_text || '', badge, routeColor(r)];
+    var vehicle = F.departureVehicle(d, byTrip);
+    return vehicle ? rec.concat(vehicle) : rec;
   });
 }
 
